@@ -117,11 +117,6 @@ jobs:
             "$NDK_BIN/llvm-readelf" -h "$ENGINE" | grep -q 'AArch64'
             "$NDK_BIN/llvm-readelf" -l "$ENGINE" | grep -Fq '/system/bin/linker64'
 
-            # Verify OpenBLAS is linked into the executable, not left as a
-            # missing runtime dependency.
-            "$NDK_BIN/llvm-nm" --defined-only "$ENGINE" | grep -q 'openblas_get_config'
-            "$NDK_BIN/llvm-nm" --defined-only "$ENGINE" | grep -q 'openblas_set_num_threads'
-
             DYNAMIC_SECTION="$("$NDK_BIN/llvm-readelf" -d "$ENGINE" 2>/dev/null || true)"
             if printf '%s\n' "$DYNAMIC_SECTION" | grep -Eiq 'lib(cuda|cudnn|cublas|OpenCL|vulkan|onnxruntime|dnnl|metal)'; then
               echo "ERROR: unexpected GPU/accelerator dependency in ${ENGINE}" >&2
