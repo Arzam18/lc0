@@ -1,4 +1,4 @@
-name: Build LC0 Android ARM64 CPU-only (OpenBLAS)
+name: Build LC0 Android ARM64 CPU (OpenBLAS NEON)
 
 on:
   workflow_dispatch:
@@ -6,25 +6,30 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: lc0-android-arm64-cpu-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build-android-arm64-cpu:
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 120
     env:
       ANDROID_NDK_VERSION: r27c
       OPENBLAS_VERSION: v0.3.33
       ISPC_VERSION: v1.31.0
 
     steps:
-      - name: Checkout multi-engine source
+      - name: Checkout LC0 source
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Install build tools
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential git curl unzip zip perl python3 python3-pip \
-            pkg-config libtbb12
+            build-essential git curl unzip zip perl python3 python3-pip pkg-config
           python3 -m pip install --user --break-system-packages meson ninja
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
@@ -39,6 +44,7 @@ jobs:
 
       - name: Build static Android ARM64 OpenBLAS
         run: |
+          set -euo pipefail
           git clone --depth 1 --branch "$OPENBLAS_VERSION" \
             https://github.com/OpenMathLib/OpenBLAS.git "$RUNNER_TEMP/OpenBLAS"
           cd "$RUNNER_TEMP/OpenBLAS"
@@ -48,15 +54,15 @@ jobs:
             NOFORTRAN=1 \
             NO_LAPACK=1 \
             NO_SHARED=1 \
+            USE_THREAD=1 \
             USE_OPENMP=0 \
             CC="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang" \
             AR="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar" \
             RANLIB="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ranlib" \
             HOSTCC=gcc \
             CFLAGS="-O3 -fPIC"
-          # Repeat the same build options during installation. In particular,
-          # NO_SHARED=1 prevents make install from looking for a .so that was
-          # intentionally not produced by the static-only build.
+          # Repeat the configuration during install: NO_SHARED=1 means no .so
+          # exists, and the same static CBLAS archive must be installed.
           make -j2 \
             PREFIX="$RUNNER_TEMP/openblas-android" \
             TARGET=CORTEXA57 \
@@ -64,6 +70,7 @@ jobs:
             NOFORTRAN=1 \
             NO_LAPACK=1 \
             NO_SHARED=1 \
+            USE_THREAD=1 \
             USE_OPENMP=0 \
             CC="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang" \
             AR="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar" \
@@ -78,6 +85,7 @@ jobs:
 
       - name: Install ISPC for ARM64 NEON vector kernels
         run: |
+          set -euo pipefail
           curl --fail --location --retry 3 \
             "https://github.com/ispc/ispc/releases/download/${ISPC_VERSION}/ispc-${ISPC_VERSION}-linux.tar.gz" \
             --output "$RUNNER_TEMP/ispc-linux.tar.gz"
@@ -86,30 +94,90 @@ jobs:
           tar -xzf "$RUNNER_TEMP/ispc-linux.tar.gz" -C "$RUNNER_TEMP/ispc" --strip-components=1
           ISPC_BIN="$(find "$RUNNER_TEMP/ispc" -type f -name ispc -perm -u+x | head -n 1)"
           test -n "$ISPC_BIN"
-          echo "$(dirname "$ISPC_BIN")" >> "$GITHUB_PATH"
           chmod +x "$ISPC_BIN"
+          echo "$(dirname "$ISPC_BIN")" >> "$GITHUB_PATH"
           "$ISPC_BIN" --version
 
-      - name: Build LC0 with BLAS as the only neural backend
-        working-directory: lc0-master
+      - name: Build and package 1, 2, and 4-thread CPU profiles
         env:
           NINJA_JOBS: 2
         run: |
-          bash scripts/build_android_arm64_cpu.sh
+          set -euo pipefail
+          NDK_BIN="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          for THREADS in 1 2 4; do
+            echo "Building LC0 with ${THREADS} OpenBLAS thread(s)"
+            BLAS_THREADS="$THREADS" \
+              BUILD_DIR="$GITHUB_WORKSPACE/build-android-arm64-cpu-${THREADS}t" \
+              bash scripts/build_android_arm64_cpu.sh
 
-      - name: Package engine-only artifact
-        run: |
-          mkdir -p "$RUNNER_TEMP/lc0-dist"
-          cp lc0-master/build-android-arm64-cpu/lc0 "$RUNNER_TEMP/lc0-dist/lc0"
-          chmod +x "$RUNNER_TEMP/lc0-dist/lc0"
-          cd "$RUNNER_TEMP/lc0-dist"
-          zip -9 "$GITHUB_WORKSPACE/LC0-Android-ARM64-CPU-OpenBLAS.zip" lc0
-          unzip -l "$GITHUB_WORKSPACE/LC0-Android-ARM64-CPU-OpenBLAS.zip"
+            ENGINE="$GITHUB_WORKSPACE/build-android-arm64-cpu-${THREADS}t/lc0"
+            test -x "$ENGINE"
 
-      - name: Upload standalone Android engine
+            # Verify Android ARM64 ELF and Android's dynamic linker.
+            "$NDK_BIN/llvm-readelf" -h "$ENGINE" | grep -q 'AArch64'
+            "$NDK_BIN/llvm-readelf" -l "$ENGINE" | grep -Fq '/system/bin/linker64'
+
+            # Verify OpenBLAS is linked into the executable, not left as a
+            # missing runtime dependency.
+            "$NDK_BIN/llvm-nm" --defined-only "$ENGINE" | grep -q 'openblas_get_config'
+            "$NDK_BIN/llvm-nm" --defined-only "$ENGINE" | grep -q 'openblas_set_num_threads'
+
+            DYNAMIC_SECTION="$("$NDK_BIN/llvm-readelf" -d "$ENGINE" 2>/dev/null || true)"
+            if printf '%s\n' "$DYNAMIC_SECTION" | grep -Eiq 'lib(cuda|cudnn|cublas|OpenCL|vulkan|onnxruntime|dnnl|metal)'; then
+              echo "ERROR: unexpected GPU/accelerator dependency in ${ENGINE}" >&2
+              printf '%s\n' "$DYNAMIC_SECTION" >&2
+              exit 1
+            fi
+
+            mkdir -p "$RUNNER_TEMP/lc0-dist-${THREADS}t"
+            cp "$ENGINE" "$RUNNER_TEMP/lc0-dist-${THREADS}t/lc0"
+            chmod +x "$RUNNER_TEMP/lc0-dist-${THREADS}t/lc0"
+            cat > "$RUNNER_TEMP/lc0-dist-${THREADS}t/README.txt" <<EOF
+          LC0 Android ARM64 CPU-only build
+          Backend: BLAS (static OpenBLAS)
+          CPU architecture: AArch64 / ARMv8-A with NEON
+          Android minimum API: 24
+          NDK: r27c
+          Default OpenBLAS internal threads: ${THREADS}
+
+          The engine needs a compatible LC0 weights file; the network is not
+          embedded in this ZIP. Set the UCI WeightsFile option to that file.
+
+          The UCI Threads option controls LC0 search workers. It is separate
+          from the OpenBLAS internal thread count built into this profile.
+          Leave UCI BackendOptions blank to use this profile's thread count.
+          It can be overridden there, for example: threads=2. Keep the UCI
+          Threads option at 1 while comparing profiles so OpenBLAS thread count
+          is the only changed factor.
+          Enable UCI_ShowEPS to see neural evaluations/second separately from
+          LC0 playout NPS.
+
+          This executable has no CUDA, OpenCL, Vulkan, or other GPU backend.
+          EOF
+            (cd "$RUNNER_TEMP/lc0-dist-${THREADS}t" && \
+              zip -9 "$GITHUB_WORKSPACE/LC0-Android-ARM64-CPU-OpenBLAS-${THREADS}T.zip" lc0 README.txt)
+          done
+
+      - name: Upload 1-thread OpenBLAS profile
         uses: actions/upload-artifact@v4
         with:
-          name: LC0-Android-ARM64-CPU-OpenBLAS
-          path: LC0-Android-ARM64-CPU-OpenBLAS.zip
+          name: LC0-Android-ARM64-CPU-OpenBLAS-1T
+          path: LC0-Android-ARM64-CPU-OpenBLAS-1T.zip
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload 2-thread OpenBLAS profile
+        uses: actions/upload-artifact@v4
+        with:
+          name: LC0-Android-ARM64-CPU-OpenBLAS-2T
+          path: LC0-Android-ARM64-CPU-OpenBLAS-2T.zip
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload 4-thread OpenBLAS profile
+        uses: actions/upload-artifact@v4
+        with:
+          name: LC0-Android-ARM64-CPU-OpenBLAS-4T
+          path: LC0-Android-ARM64-CPU-OpenBLAS-4T.zip
           if-no-files-found: error
           retention-days: 30
