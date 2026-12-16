@@ -991,13 +991,11 @@ BlasNetwork<use_eigen>::BlasNetwork(const WeightsFile& file,
 
   max_batch_size_ =
       static_cast<size_t>(options.GetOrDefault<int>("batch_size", 256));
-  // Android CPU builds can set a better OpenBLAS default at compile time.
-  // The UCI BackendOptions value `threads=N` still overrides this fallback.
-#ifndef LC0_ANDROID_DEFAULT_BLAS_THREADS
-#define LC0_ANDROID_DEFAULT_BLAS_THREADS 1
+#ifndef LC0_BLAS_DEFAULT_THREADS
+#define LC0_BLAS_DEFAULT_THREADS 1
 #endif
-  threads_ = options.GetOrDefault<int>(
-      "threads", LC0_ANDROID_DEFAULT_BLAS_THREADS);
+  // A build profile may choose a default; explicit BackendOptions override it.
+  threads_ = options.GetOrDefault<int>("threads", LC0_BLAS_DEFAULT_THREADS);
 
   auto nf = file.format().network_format();
   using NF = pblczero::NetworkFormat;
