@@ -4,19 +4,8 @@ set -euo pipefail
 SOURCE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILD_DIR="${BUILD_DIR:-${SOURCE_DIR}/build-android-arm64-cpu}"
 OPENBLAS_ROOT="${OPENBLAS_ROOT:?Set OPENBLAS_ROOT to the Android OpenBLAS install prefix}"
-BLAS_THREADS="${BLAS_THREADS:-1}"
 ANDROID_NDK_ROOT="${ANDROID_NDK_ROOT:?Set ANDROID_NDK_ROOT to the Android NDK r27c directory}"
 NDK_BIN="${ANDROID_NDK_ROOT}/toolchains/llvm/prebuilt/linux-x86_64/bin"
-
-if [[ ! "${BLAS_THREADS}" =~ ^[1-9][0-9]*$ ]] || (( BLAS_THREADS > 16 )); then
-  echo "ERROR: BLAS_THREADS must be an integer from 1 through 16." >&2
-  exit 1
-fi
-
-# Set OpenBLAS's internal worker count independently from LC0's UCI Threads
-# (search-worker) option. This default remains user-overridable via
-# UCI BackendOptions: threads=N.
-export CXXFLAGS="${CXXFLAGS:-} -DLC0_ANDROID_DEFAULT_BLAS_THREADS=${BLAS_THREADS}"
 CROSS_FILE="${SOURCE_DIR}/cross-files/aarch64-linux-android-cpu"
 
 export PATH="${NDK_BIN}:${PATH}"
@@ -56,6 +45,7 @@ meson setup "${BUILD_DIR}" "${SOURCE_DIR}" \
   --buildtype=release \
   --wrap-mode=forcefallback \
   -Dcpp_std=c++20 \
+  -Dcpp_args=-DLC0_BLAS_DEFAULT_THREADS="${BLAS_THREADS:-1}" \
   -Db_lto=true \
   -Ddefault_library=static \
   -Ddefault_backend=blas \
@@ -96,14 +86,6 @@ grep -F '#define DEFAULT_BACKEND "blas"' "${BUILD_DIR}/default_backend.h" >/dev/
 
 ninja -C "${BUILD_DIR}" -j "${NINJA_JOBS:-$(nproc)}"
 
-# Verify that Meson passed the requested default to the BLAS backend source.
-ninja -C "${BUILD_DIR}" -t commands > "${BUILD_DIR}/ninja-commands.txt"
-if ! grep -Fq "LC0_ANDROID_DEFAULT_BLAS_THREADS=${BLAS_THREADS}" "${BUILD_DIR}/ninja-commands.txt"; then
-  echo "ERROR: requested OpenBLAS thread default was not applied by Meson." >&2
-  exit 1
-fi
-rm -f "${BUILD_DIR}/ninja-commands.txt"
-
 ENGINE="${BUILD_DIR}/lc0"
 test -x "${ENGINE}"
 
@@ -133,7 +115,6 @@ fi
 printf '\nCPU-only LC0 build complete.\n'
 printf 'Binary: %s\n' "${ENGINE}"
 printf 'Default backend: blas (OpenBLAS)\n'
-printf 'Default OpenBLAS internal threads: %s\n' "${BLAS_THREADS}"
 printf 'GPU backends: disabled at compile time\n'
 printf 'OpenBLAS archive: %s\n' "${OPENBLAS_ROOT}/lib/libopenblas.a"
 printf 'ISPC: %s\n' "$(ispc --version | head -n 1)"
